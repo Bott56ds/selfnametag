@@ -4,7 +4,6 @@ jobs:
   build:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
       - uses: actions/setup-java@v4
         with:
           distribution: temurin
@@ -12,8 +11,175 @@ jobs:
       - uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: 9.5.1
+      - name: Write source files
+        run: |
+          mkdir -p "$(dirname 'build.gradle')"
+          cat > 'build.gradle' <<'SRC_END'
+          plugins { id 'net.fabricmc.fabric-loom' version '1.17-SNAPSHOT' }
+          version = '1.0.0'
+          group = 'dev.bott'
+          dependencies {
+              minecraft 'com.mojang:minecraft:26.2'
+              implementation 'net.fabricmc:fabric-loader:0.19.3'
+              implementation 'net.fabricmc.fabric-api:fabric-api:0.161.2+26.2'
+          }
+          java { toolchain { languageVersion = JavaLanguageVersion.of(25) } }
+          SRC_END
+          mkdir -p "$(dirname 'settings.gradle')"
+          cat > 'settings.gradle' <<'SRC_END'
+          pluginManagement {
+              repositories {
+                  maven { url = 'https://maven.fabricmc.net/' }
+                  gradlePluginPortal()
+              }
+          }
+          rootProject.name = 'selfnametag'
+          SRC_END
+          mkdir -p "$(dirname 'src/main/java/dev/bott/selfnametag/SelfNametag.java')"
+          cat > 'src/main/java/dev/bott/selfnametag/SelfNametag.java' <<'SRC_END'
+          package dev.bott.selfnametag;
+ 
+          import java.io.*;
+          import java.nio.file.*;
+          import java.util.Properties;
+          import net.fabricmc.api.ClientModInitializer;
+          import net.fabricmc.fabric.api.client.command.v2.ClientCommandRegistrationCallback;
+          import net.fabricmc.fabric.api.client.command.v2.ClientCommands;
+          import net.fabricmc.loader.api.FabricLoader;
+          import net.minecraft.network.chat.Component;
+ 
+          public class SelfNametag implements ClientModInitializer {
+              public static boolean showName = true;
+              public static boolean showBadges = true;
+              private static final Path FILE = FabricLoader.getInstance().getConfigDir().resolve("selfnametag.properties");
+ 
+              @Override
+              public void onInitializeClient() {
+                  load();
+                  ClientCommandRegistrationCallback.EVENT.register((dispatcher, access) -> dispatcher.register(
+                      ClientCommands.literal("ownnametag")
+                          .then(ClientCommands.literal("name").executes(c -> {
+                              showName = !showName;
+                              save();
+                              c.getSource().sendFeedback(Component.literal("Show Own Nametag: " + (showName ? "ON" : "OFF")));
+                              return 1;
+                          }))
+                          .then(ClientCommands.literal("badges").executes(c -> {
+                              showBadges = !showBadges;
+                              save();
+                              c.getSource().sendFeedback(Component.literal("Show Own Custom Badges: " + (showBadges ? "ON" : "OFF")));
+                              return 1;
+                          }))));
+              }
+ 
+              private static void load() {
+                  if (!Files.exists(FILE)) return;
+                  Properties p = new Properties();
+                  try (InputStream in = Files.newInputStream(FILE)) {
+                      p.load(in);
+                      showName = Boolean.parseBoolean(p.getProperty("showName", "true"));
+                      showBadges = Boolean.parseBoolean(p.getProperty("showBadges", "true"));
+                  } catch (IOException e) {
+                      System.err.println("[selfnametag] Could not load config: " + e);
+                  }
+              }
+ 
+              private static void save() {
+                  Properties p = new Properties();
+                  p.setProperty("showName", Boolean.toString(showName));
+                  p.setProperty("showBadges", Boolean.toString(showBadges));
+                  try (OutputStream out = Files.newOutputStream(FILE)) {
+                      p.store(out, null);
+                  } catch (IOException e) {
+                      System.err.println("[selfnametag] Could not save config: " + e);
+                  }
+              }
+          }
+          SRC_END
+          mkdir -p "$(dirname 'src/main/java/dev/bott/selfnametag/mixin/EntityRendererMixin.java')"
+          cat > 'src/main/java/dev/bott/selfnametag/mixin/EntityRendererMixin.java' <<'SRC_END'
+          package dev.bott.selfnametag.mixin;
+ 
+          import java.util.Optional;
+          import dev.bott.selfnametag.SelfNametag;
+          import net.minecraft.client.Minecraft;
+          import net.minecraft.client.renderer.entity.EntityRenderer;
+          import net.minecraft.network.chat.Component;
+          import net.minecraft.network.chat.Style;
+          import net.minecraft.world.entity.Entity;
+          import org.spongepowered.asm.mixin.Mixin;
+          import org.spongepowered.asm.mixin.injection.At;
+          import org.spongepowered.asm.mixin.injection.Inject;
+          import org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable;
+ 
+          @Mixin(EntityRenderer.class)
+          public class EntityRendererMixin {
+              // Badges ON: untouched, so the server's own prefix, suffix and fonts are drawn.
+              @Inject(method = "getNameTag(Lnet/minecraft/world/entity/Entity;)Lnet/minecraft/network/chat/Component;", at = @At("RETURN"), cancellable = true)
+              private void selfnametag$plainName(Entity entity, CallbackInfoReturnable<Component> cir) {
+                  Minecraft mc = Minecraft.getInstance();
+                  if (SelfNametag.showBadges || mc.player == null || entity != mc.player) return;
+                  String name = mc.player.getGameProfile().name();
+                  Style style = cir.getReturnValue().visit(
+                      (s, text) -> text.contains(name) ? Optional.of(s) : Optional.<Style>empty(),
+                      Style.EMPTY).orElse(Style.EMPTY);
+                  cir.setReturnValue(Component.literal(name).setStyle(style));
+              }
+          }
+          SRC_END
+          mkdir -p "$(dirname 'src/main/java/dev/bott/selfnametag/mixin/LivingEntityRendererMixin.java')"
+          cat > 'src/main/java/dev/bott/selfnametag/mixin/LivingEntityRendererMixin.java' <<'SRC_END'
+          package dev.bott.selfnametag.mixin;
+ 
+          import dev.bott.selfnametag.SelfNametag;
+          import net.minecraft.client.Minecraft;
+          import net.minecraft.client.renderer.entity.LivingEntityRenderer;
+          import net.minecraft.world.entity.LivingEntity;
+          import net.minecraft.world.scores.Team;
+          import org.spongepowered.asm.mixin.Mixin;
+          import org.spongepowered.asm.mixin.injection.At;
+          import org.spongepowered.asm.mixin.injection.Inject;
+          import org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable;
+ 
+          @Mixin(LivingEntityRenderer.class)
+          public class LivingEntityRendererMixin {
+              @Inject(method = "shouldShowName(Lnet/minecraft/world/entity/LivingEntity;D)Z", at = @At("HEAD"), cancellable = true)
+              private void selfnametag$showOwn(LivingEntity entity, double distanceSq, CallbackInfoReturnable<Boolean> cir) {
+                  Minecraft mc = Minecraft.getInstance();
+                  if (!SelfNametag.showName || entity != mc.player) return;
+                  if (mc.options.getCameraType().isFirstPerson() || entity.isInvisible()) return;
+                  Team team = entity.getTeam();
+                  if (team != null && team.getNameTagVisibility() == Team.Visibility.NEVER) return;
+                  cir.setReturnValue(true);
+              }
+          }
+          SRC_END
+          mkdir -p "$(dirname 'src/main/resources/fabric.mod.json')"
+          cat > 'src/main/resources/fabric.mod.json' <<'SRC_END'
+          {
+            "schemaVersion": 1,
+            "id": "selfnametag",
+            "version": "1.0.0",
+            "name": "Self Nametag & Badge Viewer",
+            "environment": "client",
+            "entrypoints": { "client": ["dev.bott.selfnametag.SelfNametag"] },
+            "mixins": ["selfnametag.mixins.json"],
+            "depends": { "minecraft": "~26.2", "fabricloader": ">=0.19.3", "fabric-api": "*", "java": ">=25" }
+          }
+          SRC_END
+          mkdir -p "$(dirname 'src/main/resources/selfnametag.mixins.json')"
+          cat > 'src/main/resources/selfnametag.mixins.json' <<'SRC_END'
+          {
+            "required": true,
+            "package": "dev.bott.selfnametag.mixin",
+            "compatibilityLevel": "JAVA_25",
+            "client": ["LivingEntityRendererMixin", "EntityRendererMixin"],
+            "injectors": { "defaultRequire": 1 }
+          }
+          SRC_END
       - run: gradle build
       - uses: actions/upload-artifact@v4
         with:
           name: selfnametag
           path: build/libs/*.jar
+ 
